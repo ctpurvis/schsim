@@ -43,6 +43,57 @@ const Queue = struct {
 };
 
 pub fn main() !void {
+    const allocator = std.heap.page_allocator;
+    var mode: []const u8 = "FF"; // using as default
+    var q: u32 = 1;
+    var infile: []const u8 = "";
+    var outfile: []const u8 = "";
+
+    var args = try std.process.argsWithAllocator(allocator);
+    defer args.deinit();
+    _ = args.next();
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "-s")) {
+            mode = args.next() orelse "FF";
+        } else if (std.mem.eql(u8, arg, "-q")) {
+            const q_text = args.next() orelse "1";
+            q = try std.fmt.parseInt(u32, q_text, 10);
+        } else if (infile.len == 0) {
+            infile = arg;
+        } else {
+            outfile = arg;
+        }
+    }
+    const contents = try std.fs.cwd().readFileAlloc(allocator, infile, 1024 * 1024);
+
+    // Store all processes from the file in a list
+    var processes: std.ArrayList(Process) = .empty;
+
+    var lines = std.mem.splitScalar(u8, contents, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \r\t");
+        if (line.len == 0) continue;
+
+        // Lines starting with '"' are processes; lines starting with ',' are I/O bursts
+        if (line[0] == '"') {
+            var parts = std.mem.tokenizeAny(u8, line, ", \"");
+            const name = parts.next() orelse continue;
+            const arrival = try std.fmt.parseInt(u32, parts.next() orelse "0", 10);
+            const service = try std.fmt.parseInt(u32, parts.next() orelse "0", 10);
+
+            try processes.append(allocator, Process{
+                .name = name,
+                .arrival = arrival,
+                .service = service,
+                .remaining = service,
+            });
+        }
+    }
+
+
+
+
+
     // Prints to stderr (it's a shortcut based on `std.io.getStdErr()`)
     std.debug.print("All your {s} are belong to us.\n", .{"codebase"});
 
