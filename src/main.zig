@@ -10,7 +10,7 @@ const Process = struct {
     finished: u32 =0,
 
     pub fn turnaround(self: *const Process)u32 {
-        return self.finished -self.arrival;
+        return self.finished - self.arrival;
     }
 
     pub fn normalizedturnaround(self: *const Process)f64 {
@@ -42,18 +42,76 @@ const Queue = struct {
 
 };
 
-pub fn main() !void {
-    const allocator = std.heap.page_allocator;
+const Scheduler = struct {
+    allocator: std.mem.Allocator,
+    mode: []const u8,
+    q: u32,
+    clock: u32 = 0,
+    total_processes: usize,
+    arrival: Queue = .{},
+    ready: Queue = .{},
+    cpu: ?*Process = null,
+    finished: Queue = .{},
+
+    pub fn select(self: *Scheduler) ?*Process {
+        if (self.ready.len() == 0) return null;
+        return self.ready.pop();
+    }
+    pub fn tick(self: *Scheduler) !void {
+
+        var i: usize = 0;
+        while (i < self.arrival.len()) {
+            if (self.arrival.items.items[i].arrival == self.clock) {
+                const p = self.arrival.items.orderedRemove(i);
+                try self.ready.push(self.allocator, p);
+            } else {
+                i += 1;
+            }
+        }
+        if (self.cpu == null) {
+            self.cpu = self.select();
+            if (self.cpu) |p| {
+                if (p.start == null) {
+                    p.start = self.clock;
+                }
+            }
+        }
+        for (self.ready.items.items) |p| {
+            p.wait += 1;
+        }
+
+        if (self.cpu) |p| {
+            p.remaining -= 1;
+
+            // If process finished its CPU time, move to Finish Queue
+            if (p.remaining == 0) {
+                p.finished = self.clock + 1;
+                try self.finished.push(self.allocator, p);
+                self.cpu = null;
+            }
+        }
+
+        self.clock += 1;
+    }
+
+};
+
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
     var mode: []const u8 = "FF"; // using as default
     var q: u32 = 1;
     var infile: []const u8 = "";
     var outfile: []const u8 = "";
 
-    var args = try std.process.argsWithAllocator(allocator);
+    var args = try init.minimal.args.iterateAllocator(allocator);
     defer args.deinit();
     _ = args.next();
     while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "-s")) {
+        if (std.mem.eql(u8, arg, "-v")) {
+            continue;
+        }else if (std.mem.eql(u8, arg, "-s")) {
             mode = args.next() orelse "FF";
         } else if (std.mem.eql(u8, arg, "-q")) {
             const q_text = args.next() orelse "1";
@@ -64,9 +122,9 @@ pub fn main() !void {
             outfile = arg;
         }
     }
-    const contents = try std.fs.cwd().readFileAlloc(allocator, infile, 1024 * 1024);
+     const contents = try std.Io.Dir.cwd().readFileAlloc(io, infile, allocator, .limited(1024 * 1024));
 
-    // Store all processes from the file in a list
+    
     var processes: std.ArrayList(Process) = .empty;
 
     var lines = std.mem.splitScalar(u8, contents, '\n');
@@ -74,7 +132,6 @@ pub fn main() !void {
         const line = std.mem.trim(u8, raw_line, " \r\t");
         if (line.len == 0) continue;
 
-        // Lines starting with '"' are processes; lines starting with ',' are I/O bursts
         if (line[0] == '"') {
             var parts = std.mem.tokenizeAny(u8, line, ", \"");
             const name = parts.next() orelse continue;
@@ -91,23 +148,52 @@ pub fn main() !void {
     }
 
 
+    var sched = Scheduler{
+        .allocator = allocator,
+        .mode = mode,
+        .q = q,
+        .total_processes = processes.items.len,
+    };
 
+    for (processes.items) |*p| {
+        try sched.arrival.push(allocator, p);
+    }
 
+    while (sched.finished.len() < sched.total_processes) {
+        try sched.tick();
+    }
+    const out_file = try std.Io.Dir.cwd().createFile(io, outfile, .{});
+    defer out_file.close(io);
+    
+    var out_buf: [4096]u8 = undefined;
+    var writer = out_file.writer(io, &out_buf);
+    const out = &writer.interface;
 
-    // Prints to stderr (it's a shortcut based on `std.io.getStdErr()`)
-    std.debug.print("All your {s} are belong to us.\n", .{"codebase"});
+    try out.print("\"name\", \"arrival time\", \"service time\", \"start time\", \"total wait time\", \"finish time\", \"turnaround time\", \"normalized turnaround\"\n", .{});
 
-    // stdout is for the actual output of your application, for example if you
-    // are implementing gzip, then only the compressed bytes should be sent to
-    // stdout, not any debugging messages.
-    var stdout = std.fs.File.stdout().writer(&.{});
+    var total_tat: f64 = 0;
+    var total_ntat: f64 = 0;
 
-    try stdout.interface.print("Run `zig build test` to run the tests.\n", .{});
-}
+    for (sched.finished.items.items) |p| {
+        const tat = p.turnaround();
+        const ntat = p.normalizedturnaround();
+        total_tat += @floatFromInt(tat);
+        total_ntat += ntat;
 
-test "simple test" {
-    var list = std.ArrayList(i32).init(std.testing.allocator);
-    defer list.deinit(); // try commenting this out and see if zig detects the memory leak!
-    try list.append(42);
-    try std.testing.expectEqual(@as(i32, 42), list.pop());
+        try out.print("\"{s}\", {d}, {d}, {d}, {d}, {d}, {d}, {d:.2}\n", .{
+            p.name,
+            p.arrival,
+            p.service,
+            p.start orelse 0,
+            p.wait,
+            p.finished,
+            tat,
+            ntat,
+        });
+    }
+
+    const count: f64 = @floatFromInt(sched.finished.len());
+    try out.print("{d:.2}, {d:.2}\n", .{ total_tat / count, total_ntat / count });
+    try out.flush();
+
 }
