@@ -52,6 +52,7 @@ const Scheduler = struct {
     ready: Queue = .{},
     cpu: ?*Process = null,
     finished: Queue = .{},
+    slices: u32 =0,
 
     pub fn select(self: *Scheduler) ?*Process {
         if (self.ready.len()  == 0) return null;
@@ -68,6 +69,10 @@ const Scheduler = struct {
 
             if (std.mem.eql(u8, self.mode, "SP")) {
                 if (current.service < best_p.service) {
+                    best = i;
+                }
+                } else if (std.mem.eql(u8, self.mode, "SR")) {
+                    if (current.remaining < best_p.remaining) {
                     best = i;
                 }
             } else if (std.mem.eql(u8, self.mode, "HR")) {
@@ -98,6 +103,17 @@ const Scheduler = struct {
                 i += 1;
             }
         }
+        if (std.mem.eql(u8, self.mode, "SR")) {
+            if (self.cpu) |running| {
+                for (self.ready.items.items) |waiting| {
+                    if (waiting.remaining < running.remaining) {
+                        try self.ready.push(self.allocator, running);
+                        self.cpu = null;
+                        break;
+                    }
+                }
+            }
+        }
         if (self.cpu == null) {
             self.cpu = self.select();
             if (self.cpu) |p| {
@@ -112,15 +128,19 @@ const Scheduler = struct {
 
         if (self.cpu) |p| {
             p.remaining -= 1;
+            self.slices += 1;
 
-            // If process finished its CPU time, move to Finish Queue
             if (p.remaining == 0) {
                 p.finished = self.clock + 1;
                 try self.finished.push(self.allocator, p);
                 self.cpu = null;
-            }
+                self.slices = 0;
+            }else if (std.mem.eql(u8, self.mode, "RR") and self.slices == self.q) {
+                try self.ready.push(self.allocator, p);
+                self.cpu = null;
+                self.slices = 0;
         }
-
+        }
         self.clock += 1;
     }
 
