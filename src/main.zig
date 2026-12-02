@@ -54,8 +54,38 @@ const Scheduler = struct {
     finished: Queue = .{},
 
     pub fn select(self: *Scheduler) ?*Process {
-        if (self.ready.len() == 0) return null;
-        return self.ready.pop();
+        if (self.ready.len()  == 0) return null;
+
+        if (std.mem.eql(u8, self.mode, "FF") or std.mem.eql(u8, self.mode, "RR")) {
+            return self.ready.pop();
+        }
+
+        var best: usize = 0;
+        var i: usize = 1;
+        while (i < self.ready.len()) : (i += 1) {
+            const current = self.ready.items.items[i];
+            const best_p = self.ready.items.items[best];
+
+            if (std.mem.eql(u8, self.mode, "SP")) {
+                if (current.service < best_p.service) {
+                    best = i;
+                }
+            } else if (std.mem.eql(u8, self.mode, "HR")) {
+                const cur_wait: f64 = @floatFromInt(current.wait);
+                const cur_stime: f64 = @floatFromInt(current.service);
+                const cur_ratio = (cur_wait + cur_stime) / cur_stime;
+
+                const best_wait: f64 = @floatFromInt(best_p.wait);
+                const best_stime: f64 = @floatFromInt(best_p.service);
+                const best_ratio = (best_wait + best_stime) / best_stime;
+
+                if (cur_ratio > best_ratio) {
+                    best = i;
+                }
+            }
+        }
+
+        return self.ready.items.orderedRemove(best);
     }
     pub fn tick(self: *Scheduler) !void {
 
